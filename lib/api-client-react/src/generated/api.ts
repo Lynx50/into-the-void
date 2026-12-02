@@ -22,6 +22,7 @@ import type {
   GetReceiveCountParams,
   HealthStatus,
   ReactRequest,
+  ReactedThought,
   ReceiveCount,
   ReceiveThoughtRequest,
   ReceivedThought,
@@ -485,8 +486,8 @@ export const reactToThought = async (
   id: number,
   reactRequest: ReactRequest,
   options?: RequestInit,
-): Promise<Thought> => {
-  return customFetch<Thought>(getReactToThoughtUrl(id), {
+): Promise<ReactedThought> => {
+  return customFetch<ReactedThought>(getReactToThoughtUrl(id), {
     ...options,
     method: "POST",
     headers: { "Content-Type": "application/json", ...options?.headers },

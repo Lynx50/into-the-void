@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { Request } from "express";
+import { getDeviceSessionSigningKey, strictSessions, verifyDeviceAccess } from "./device-session";
 
 type SessionPayload = {
   userId: string;
@@ -100,6 +101,10 @@ export function resolveSessionUserId(req: Request): string | null {
     return null;
   }
 
+  if (strictSessions()) {
+    const key = getDeviceSessionSigningKey();
+    return key ? verifyDeviceAccess(token, key) : null;
+  }
   return verifySessionToken(token)?.userId ?? null;
 }
 

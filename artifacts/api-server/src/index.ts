@@ -8,8 +8,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const artifactDir = path.resolve(__dirname, "..");
 
-loadEnvFile(path.join(artifactDir, ".env"));
-loadEnvFile(path.join(artifactDir, "..", "..", ".env"));
+if (process.env.NODE_ENV !== "test") {
+  loadEnvFile(path.join(artifactDir, ".env"));
+  loadEnvFile(path.join(artifactDir, "..", "..", ".env"));
+}
 
 process.env.NODE_ENV ??= "development";
 
@@ -260,7 +262,7 @@ async function bootstrap() {
 }
 
 const port = Number(process.env.PORT || 3001);
-const host = "0.0.0.0";
+const host = process.env.NODE_ENV === "test" ? "127.0.0.1" : "0.0.0.0";
 
 try {
   await bootstrap();
@@ -268,7 +270,7 @@ try {
   app.listen(port, host, () => {
     console.log("Server listening");
     console.log("port:", port);
-    console.log('host: "0.0.0.0"');
+    console.log("host:", host);
     console.log("database:", getSafeDatabaseLabel());
     console.log("node_env:", process.env.NODE_ENV);
   });

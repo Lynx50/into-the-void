@@ -27,9 +27,15 @@ export const SubmitThoughtBody = zod.object({
 /**
  * @summary Receive a random thought from the void
  */
+
+export const receiveThoughtBodyExcludeThoughtIdsMax = 500;
+
 export const ReceiveThoughtBody = zod.object({
   userId: zod.string(),
-  excludeThoughtIds: zod.array(zod.number().int().positive()).max(500).optional(),
+  excludeThoughtIds: zod
+    .array(zod.number().min(1))
+    .max(receiveThoughtBodyExcludeThoughtIdsMax)
+    .optional(),
 });
 
 export const ReceiveThoughtResponse = zod.object({
@@ -83,12 +89,22 @@ export const ReactToThoughtBody = zod.object({
   reactionType: zod.enum(["felt_this", "made_think"]),
 });
 
-export const ReactToThoughtResponse = zod.object({
-  id: zod.number(),
-  userId: zod.string(),
-  content: zod.string(),
-  mood: zod.string().nullable(),
-  feltThisCount: zod.number(),
-  madeThinkCount: zod.number(),
-  createdAt: zod.string(),
-});
+export const ReactToThoughtResponse = zod
+  .object({
+    id: zod.number(),
+    content: zod.string(),
+    mood: zod.string().nullable(),
+    feltThisCount: zod.number(),
+    madeThinkCount: zod.number(),
+  })
+  .and(
+    zod.object({
+      createdAt: zod.string(),
+      userId: zod
+        .string()
+        .optional()
+        .describe(
+          "Legacy compatibility only; omitted in containment and strict modes.",
+        ),
+    }),
+  );

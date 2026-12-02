@@ -10,6 +10,7 @@ export * from "./errorResponse";
 export * from "./getMyThoughtsParams";
 export * from "./getReceiveCountParams";
 export * from "./healthStatus";
+export * from "./reactedThought";
 export * from "./reactRequest";
 export * from "./reactRequestReactionType";
 export * from "./receiveCount";

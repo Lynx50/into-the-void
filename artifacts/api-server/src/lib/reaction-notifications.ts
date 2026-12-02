@@ -58,8 +58,7 @@ function messagingClient() {
 function isInvalidTokenError(code?: string): boolean {
   return (
     code === "messaging/registration-token-not-registered" ||
-    code === "messaging/invalid-registration-token" ||
-    code === "messaging/invalid-argument"
+    code === "messaging/invalid-registration-token"
   );
 }
 
@@ -99,8 +98,10 @@ async function sendAnonymousNotification(input: {
   );
   if (invalidTokens.length > 0) {
     await db
-      .delete(notificationDevicesTable)
-      .where(inArray(notificationDevicesTable.token, invalidTokens));
+      .update(notificationDevicesTable)
+      .set({ voidNotificationsEnabled: false, updatedAt: new Date() })
+      .where(and(eq(notificationDevicesTable.userId, input.thoughtOwnerId),
+        inArray(notificationDevicesTable.token, invalidTokens)));
   }
 
   return result.successCount > 0 ? "sent" : "failed";

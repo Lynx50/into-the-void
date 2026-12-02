@@ -29,6 +29,15 @@ export interface ReceivedThought {
   madeThinkCount: number;
 }
 
+export type ReactedThought = ReceivedThought & {
+  createdAt: string;
+  /**
+   * Legacy compatibility only; omitted in containment and strict modes.
+   * @deprecated
+   */
+  userId?: string;
+};
+
 export interface SubmitThoughtRequest {
   userId: string;
   content: string;
@@ -38,6 +47,8 @@ export interface SubmitThoughtRequest {
 
 export interface ReceiveThoughtRequest {
   userId: string;
+  /** @maxItems 500 */
+  excludeThoughtIds?: number[];
 }
 
 export type ReactRequestReactionType =

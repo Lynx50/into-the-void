@@ -20,8 +20,9 @@ import {
   ReactToThoughtParams,
   ReactToThoughtBody,
 } from "@workspace/api-zod";
-import { eq, sql, ne, and, gte, lt, count } from "drizzle-orm";
+import { eq, sql, ne, and, gte, lt, count, inArray } from "drizzle-orm";
 import { isValidAnonymousUserId, resolveSessionUserId } from "../lib/session";
+import { containment, getDeviceSessionSigningKey, strictSessions } from "../lib/device-session";
 import {
   recentCutoff,
   SEED_USER_ID,
@@ -96,7 +97,7 @@ function resolveAuthenticatedUserId(
     };
   }
 
-  const userId = sessionUserId ?? requestUserId;
+  const userId = sessionUserId ?? (strictSessions() ? null : requestUserId);
 
   if (!userId || !isValidAnonymousUserId(userId)) {
     return {
@@ -246,10 +247,10 @@ async function getUserThoughtCounts(userId: string): Promise<{
 async function recordThoughtReceived(
   userId: string,
   thoughtId: number,
-): Promise<{ id: number } | null> {
+): Promise<{ id: number } | "limit" | "locked" | null> {
   return db.transaction(async (tx) => {
     await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtext(${`${userId}:${thoughtId}`}))`,
+      sql`SELECT pg_advisory_xact_lock(hashtext(${`receive-quota:${userId}`}))`,
     );
 
     const [existing] = await tx
@@ -264,6 +265,15 @@ async function recordThoughtReceived(
       .limit(1);
     if (existing) return null;
 
+    const startedAt = getStartOfUtcDay();
+    const [release] = await tx.select({ id: thoughtsTable.id }).from(thoughtsTable)
+      .where(and(eq(thoughtsTable.userId, userId), gte(thoughtsTable.createdAt, startedAt))).limit(1);
+    if (!release) return "locked";
+    if (process.env.NODE_ENV !== "development") {
+      const [usage] = await tx.select({ total: count() }).from(receivesTable)
+        .where(and(eq(receivesTable.userId, userId), gte(receivesTable.receivedAt, startedAt)));
+      if ((usage?.total ?? 0) >= DAILY_RECEIVE_LIMIT) return "limit";
+    }
     const [received] = await tx
       .insert(receivesTable)
       .values({ userId, thoughtId, receivedAt: new Date() })
@@ -317,6 +327,14 @@ function buildEligibleThoughtPredicates(
   };
 }
 
+function receivedAndAvailable(userId: string) {
+  const { activeAndEligible, notReported, notReportedByUser } = buildEligibleThoughtPredicates(userId);
+  return and(activeAndEligible, notReported, notReportedByUser, ne(thoughtsTable.userId, userId), sql`EXISTS (
+    SELECT 1 FROM ${receivesTable}
+    WHERE ${receivesTable.userId} = ${userId} AND ${receivesTable.thoughtId} = ${thoughtsTable.id}
+  )`);
+}
+
 function pruneRateLimitBuckets(now = Date.now()): void {
   if (now - lastBucketPruneAt < 60_000) {
     return;
@@ -352,11 +370,17 @@ function createRateLimitMiddleware(
     const now = Date.now();
     pruneRateLimitBuckets(now);
 
-    const userId = getUserId?.(req) ?? "anonymous";
-    const key = `${prefix}:${getClientIp(req)}:${userId}`;
+    const strict = strictSessions();
+    const userId = (strict ? resolveSessionUserId(req) : getUserId?.(req)) ?? "anonymous";
+    const client = strict ? req.ip ?? req.socket.remoteAddress ?? "unknown" : getClientIp(req);
+    const key = `${prefix}:${client}:${userId}`;
 
     const existing = rateLimitBuckets.get(key);
     if (!existing || existing.resetAt <= now) {
+      if (strict && !existing && rateLimitBuckets.size >= 10_000) {
+        res.status(429).json({ error: rule.message });
+        return;
+      }
       rateLimitBuckets.set(key, {
         count: 1,
         resetAt: now + rule.windowMs,
@@ -402,6 +426,12 @@ const receiveRateLimit = createRateLimitMiddleware(
     message: "Too many receive attempts. Please slow down and try again soon.",
   },
   (req) => (typeof req.body?.userId === "string" ? req.body.userId : undefined),
+);
+
+const heldCountsRateLimit = createRateLimitMiddleware(
+  "held-reaction-counts",
+  { windowMs: 60_000, max: 30, message: "Please wait before refreshing reactions." },
+  (req) => resolveSessionUserId(req) ?? undefined,
 );
 
 const reactRateLimit = createRateLimitMiddleware(
@@ -563,6 +593,14 @@ router.post("/thoughts/receive", receiveRateLimit, async (req, res) => {
     }
 
     const receive = await recordThoughtReceived(userId, thought.id);
+    if (receive === "limit") {
+      res.status(429).json({ error: "Daily receive limit reached. Come back tomorrow." });
+      return;
+    }
+    if (receive === "locked") {
+      res.status(403).json({ error: "Release one thought to wake the void today." });
+      return;
+    }
     if (!receive) {
       res.status(404).json({
         error: "The void is quiet right now. Try again soon.",
@@ -764,6 +802,14 @@ router.post("/thoughts/receive-claim", receiveRateLimit, async (req, res) => {
     }
 
     const receive = await recordThoughtReceived(userId, thought.id);
+    if (receive === "limit") {
+      res.status(429).json({ error: "Daily receive limit reached. Come back tomorrow." });
+      return;
+    }
+    if (receive === "locked") {
+      res.status(403).json({ error: "Release one thought to wake the void today." });
+      return;
+    }
     if (!receive) {
       res.status(409).json({ error: "Thought already received." });
       return;
@@ -794,6 +840,42 @@ router.post("/thoughts/receive-claim", receiveRateLimit, async (req, res) => {
   }
 });
 
+router.post("/thoughts/held-reaction-counts", heldCountsRateLimit, async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  // Legacy session reissue must be hardened before this lookup is enabled in production.
+  if (process.env.ENABLE_HELD_ORBIT_COUNTS !== "true" || !strictSessions() || !getDeviceSessionSigningKey()) {
+    res.status(503).json({ error: "Reaction counts are unavailable" });
+    return;
+  }
+  const userId = resolveSessionUserId(req);
+  if (!userId) {
+    res.status(401).json({ error: "An anonymous session is required" });
+    return;
+  }
+  const ids: unknown = req.body?.thoughtIds;
+  if (!Array.isArray(ids) || !ids.length || ids.length > 40 || !ids.every(
+    (id) => typeof id === "number" && Number.isInteger(id) && id > 0 && id <= 2147483647,
+  )) {
+    res.status(400).json({ error: "Invalid thought list" });
+    return;
+  }
+  const { activeAndEligible, notReported, notReportedByUser } = buildEligibleThoughtPredicates(userId);
+  try {
+    const counts = await db.selectDistinct({
+      thoughtId: thoughtsTable.id,
+      feltThisCount: thoughtsTable.feltThisCount,
+      madeThinkCount: thoughtsTable.madeThinkCount,
+    }).from(thoughtsTable)
+      .innerJoin(receivesTable, and(eq(receivesTable.thoughtId, thoughtsTable.id), eq(receivesTable.userId, userId)))
+      .where(and(inArray(thoughtsTable.id, [...new Set<number>(ids)]),
+        ne(thoughtsTable.userId, userId), ne(thoughtsTable.userId, SEED_USER_ID),
+        activeAndEligible, notReported, notReportedByUser));
+    res.json({ counts });
+  } catch {
+    res.status(500).json({ error: "Reaction counts are unavailable" });
+  }
+});
+
 router.get("/thoughts/my", async (req, res) => {
   const parsed = GetMyThoughtsQueryParams.safeParse(req.query);
   if (!parsed.success) {
@@ -812,6 +894,7 @@ router.get("/thoughts/my", async (req, res) => {
   try {
     await ensureAnonymousUser(userId);
 
+    const { activeAndEligible, notReported } = buildEligibleThoughtPredicates(userId);
     const thoughts = await db
       .select({
         id: thoughtsTable.id,
@@ -821,6 +904,7 @@ router.get("/thoughts/my", async (req, res) => {
         feltThisCount: thoughtsTable.feltThisCount,
         madeThinkCount: thoughtsTable.madeThinkCount,
         createdAt: thoughtsTable.createdAt,
+        canResurface: sql<boolean>`(${activeAndEligible} AND ${notReported})`,
         chosenAsThoughtOfDay: sql<boolean>`EXISTS (
           SELECT 1 FROM ${dailyThoughtSelectionsTable}
           WHERE ${dailyThoughtSelectionsTable.thoughtId} = ${thoughtsTable.id}
@@ -842,6 +926,7 @@ router.get("/thoughts/my", async (req, res) => {
         reactionCount: t.feltThisCount + t.madeThinkCount,
         hasReactions: t.feltThisCount + t.madeThinkCount > 0,
         createdAt: t.createdAt.toISOString(),
+        canResurface: t.canResurface,
         chosenAsThoughtOfDay: t.chosenAsThoughtOfDay,
       })),
     );
@@ -965,7 +1050,7 @@ router.post("/thoughts/:id/react", reactRateLimit, async (req, res) => {
           createdAt: thoughtsTable.createdAt,
         })
         .from(thoughtsTable)
-        .where(eq(thoughtsTable.id, id));
+        .where(and(eq(thoughtsTable.id, id), containment() ? receivedAndAvailable(userId) : undefined));
 
       if (!thought) return null;
 
@@ -1030,7 +1115,7 @@ router.post("/thoughts/:id/react", reactRateLimit, async (req, res) => {
 
     res.json({
       id: updated.id,
-      userId: updated.userId,
+      ...(containment() ? {} : { userId: updated.userId }),
       content: updated.content,
       mood: updated.mood,
       feltThisCount: updated.feltThisCount,
@@ -1055,7 +1140,7 @@ type ReportCategory = (typeof VALID_REPORT_CATEGORIES)[number];
 router.post("/thoughts/:id/report", reportRateLimit, async (req, res) => {
   const rawId = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id;
   const id = parseInt(rawId ?? "", 10);
-  if (isNaN(id)) {
+  if (!rawId || !/^\d+$/.test(rawId) || id < 1 || id > 2147483647) {
     res.status(400).json({ error: "Invalid thought id" });
     return;
   }
@@ -1093,13 +1178,25 @@ router.post("/thoughts/:id/report", reportRateLimit, async (req, res) => {
       return;
     }
 
-    await db.insert(reactionsTable).values({
-      userId,
-      thoughtId: id,
-      reactionType,
+    const inserted = await db.transaction(async (tx) => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`report:${userId}:${id}`}))`);
+      const [prior] = await tx.select({ id: reactionsTable.id }).from(reactionsTable)
+        .where(and(eq(reactionsTable.userId, userId), eq(reactionsTable.thoughtId, id),
+          sql`${reactionsTable.reactionType} LIKE 'report%'`)).limit(1);
+      if (prior) return "existing";
+      if (containment()) {
+        const [eligible] = await tx.select({ id: thoughtsTable.id }).from(thoughtsTable)
+          .where(and(eq(thoughtsTable.id, id), receivedAndAvailable(userId))).limit(1);
+        if (!eligible) return "unavailable";
+      }
+      await tx.insert(reactionsTable).values({ userId, thoughtId: id, reactionType });
+      return "inserted";
     });
-
-    res.status(201).json({ reported: true });
+    if (inserted === "unavailable") {
+      res.status(404).json({ error: "Thought not found" });
+      return;
+    }
+    res.status(inserted === "existing" ? 200 : 201).json({ reported: true });
   } catch (err: any) {
     console.error("POST /thoughts/:id/report ERROR:", err);
     res.status(500).json({ error: "Failed to report thought" });

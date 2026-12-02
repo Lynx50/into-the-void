@@ -8,5 +8,6 @@
 
 export interface ReceiveThoughtRequest {
   userId: string;
+  /** @maxItems 500 */
   excludeThoughtIds?: number[];
 }

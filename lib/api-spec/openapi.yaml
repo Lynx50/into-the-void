@@ -147,7 +147,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Thought"
+                $ref: "#/components/schemas/ReactedThought"
         "404":
           description: Thought not found
           content:
@@ -211,6 +211,20 @@ components:
         - feltThisCount
         - madeThinkCount
 
+    ReactedThought:
+      allOf:
+        - $ref: "#/components/schemas/ReceivedThought"
+        - type: object
+          properties:
+            createdAt:
+              type: string
+            userId:
+              type: string
+              deprecated: true
+              description: Legacy compatibility only; omitted in containment and strict modes.
+          required:
+            - createdAt
+
     SubmitThoughtRequest:
       type: object
       properties:
@@ -229,6 +243,12 @@ components:
       properties:
         userId:
           type: string
+        excludeThoughtIds:
+          type: array
+          maxItems: 500
+          items:
+            type: integer
+            minimum: 1
       required:
         - userId
 
