@@ -139,6 +139,24 @@ function normalizeExcludedThoughtIds(ids: unknown): number[] {
   ].slice(0, 500);
 }
 
+function getWriteRequestId(value: unknown): string | null | undefined {
+  if (value === undefined) return null;
+  if (typeof value === "string" && /^[a-f0-9]{32}$/.test(value)) return value;
+  return undefined;
+}
+
+function isKeyedWrite(req: Request): boolean {
+  return req.path.toLowerCase().replace(/\/+$/, "").endsWith("-once");
+}
+
+const requireSecureWrite: RequestHandler = (req, res, next) => {
+  if (isKeyedWrite(req) && (!strictSessions() || !getDeviceSessionSigningKey())) {
+    res.status(503).json({ error: "Secure writes are not available." });
+    return;
+  }
+  next();
+};
+
 async function findReceiveCandidate(
   userId: string,
   excludedThoughtIds: number[],
@@ -247,11 +265,18 @@ async function getUserThoughtCounts(userId: string): Promise<{
 async function recordThoughtReceived(
   userId: string,
   thoughtId: number,
-): Promise<{ id: number } | "limit" | "locked" | null> {
+  requestId: string | null,
+): Promise<{ id: number } | "limit" | "locked" | "replay" | null> {
   return db.transaction(async (tx) => {
     await tx.execute(
       sql`SELECT pg_advisory_xact_lock(hashtext(${`receive-quota:${userId}`}))`,
     );
+
+    if (requestId) {
+      const [previous] = await tx.select({ id: receivesTable.id }).from(receivesTable)
+        .where(and(eq(receivesTable.userId, userId), eq(receivesTable.receiveRequestId, requestId))).limit(1);
+      if (previous) return "replay";
+    }
 
     const [existing] = await tx
       .select({ id: receivesTable.id })
@@ -276,10 +301,47 @@ async function recordThoughtReceived(
     }
     const [received] = await tx
       .insert(receivesTable)
-      .values({ userId, thoughtId, receivedAt: new Date() })
+      .values({ userId, thoughtId, receivedAt: new Date(), receiveRequestId: requestId })
       .returning({ id: receivesTable.id });
     return received;
   });
+}
+
+async function getReceiveReplay(userId: string, requestId: string | null, claimId?: number) {
+  if (!requestId) return undefined;
+  const [receipt] = await db.select({ thoughtId: receivesTable.thoughtId, receivedAt: receivesTable.receivedAt })
+    .from(receivesTable)
+    .where(and(eq(receivesTable.userId, userId), eq(receivesTable.receiveRequestId, requestId))).limit(1);
+  if (!receipt) return undefined;
+  if (receipt.receivedAt < getStartOfUtcDay() || (claimId !== undefined && claimId !== receipt.thoughtId)) return null;
+  const { activeAndEligible, notReported, notReportedByUser } = buildEligibleThoughtPredicates(userId);
+  const [thought] = await db.select({
+    id: thoughtsTable.id,
+    userId: thoughtsTable.userId,
+    content: thoughtsTable.content,
+    mood: thoughtsTable.mood,
+    feltThisCount: thoughtsTable.feltThisCount,
+    madeThinkCount: thoughtsTable.madeThinkCount,
+  }).from(thoughtsTable).where(and(
+    eq(thoughtsTable.id, receipt.thoughtId), ne(thoughtsTable.userId, userId),
+    activeAndEligible, notReported, notReportedByUser,
+  )).limit(1);
+  if (!thought) return null;
+  const { userId: owner, ...safe } = thought;
+  return {
+    ...safe,
+    receiveState: await getReceiveStateForReply(userId),
+    source: owner === SEED_USER_ID ? "seed" : "user",
+    reactionCount: safe.feltThisCount + safe.madeThinkCount,
+    hasReactions: safe.feltThisCount + safe.madeThinkCount > 0,
+  };
+}
+
+async function getReceiveStateForReply(userId: string) {
+  const start = getStartOfUtcDay();
+  const [usage] = await db.select({ total: count() }).from(receivesTable)
+    .where(and(eq(receivesTable.userId, userId), gte(receivesTable.receivedAt, start)));
+  return { dateUtc: start.toISOString().slice(0, 10), count: usage?.total ?? 0 };
 }
 
 function buildEligibleThoughtPredicates(
@@ -454,7 +516,7 @@ const reportRateLimit = createRateLimitMiddleware(
   (req) => (typeof req.body?.userId === "string" ? req.body.userId : undefined),
 );
 
-router.post("/thoughts", submitRateLimit, async (req, res) => {
+router.post(["/thoughts", "/thoughts/release-once"], requireSecureWrite, submitRateLimit, async (req, res) => {
   const parsed = SubmitThoughtBody.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "Invalid request body" });
@@ -469,6 +531,11 @@ router.post("/thoughts", submitRateLimit, async (req, res) => {
 
   const { userId } = auth;
   const { content, mood } = parsed.data;
+  const requestId = isKeyedWrite(req) ? getWriteRequestId(req.body?.requestId) : null;
+  if (requestId === undefined || (isKeyedWrite(req) && !requestId)) {
+    res.status(400).json({ error: "Invalid release request ID." });
+    return;
+  }
 
   if (!content || content.trim().length === 0) {
     res.status(400).json({ error: "Content cannot be empty" });
@@ -490,24 +557,37 @@ router.post("/thoughts", submitRateLimit, async (req, res) => {
   try {
     await ensureAnonymousUser(userId);
 
-    const [thought] = await db
+    const releasedFields = {
+      id: thoughtsTable.id,
+      userId: thoughtsTable.userId,
+      content: thoughtsTable.content,
+      mood: thoughtsTable.mood,
+      feltThisCount: thoughtsTable.feltThisCount,
+      madeThinkCount: thoughtsTable.madeThinkCount,
+      createdAt: thoughtsTable.createdAt,
+    };
+    const insert = db
       .insert(thoughtsTable)
       .values({
         userId,
         content: content.trim(),
         mood: mood ?? null,
-      })
-      .returning({
-        id: thoughtsTable.id,
-        userId: thoughtsTable.userId,
-        content: thoughtsTable.content,
-        mood: thoughtsTable.mood,
-        feltThisCount: thoughtsTable.feltThisCount,
-        madeThinkCount: thoughtsTable.madeThinkCount,
-        createdAt: thoughtsTable.createdAt,
+        releaseRequestId: requestId,
       });
+    const [inserted] = await (requestId
+      ? insert.onConflictDoNothing({ target: [thoughtsTable.userId, thoughtsTable.releaseRequestId] })
+      : insert).returning(releasedFields);
+    const [previous] = !inserted && requestId
+      ? await db.select(releasedFields).from(thoughtsTable)
+        .where(and(eq(thoughtsTable.userId, userId), eq(thoughtsTable.releaseRequestId, requestId))).limit(1)
+      : [];
+    const thought = inserted ?? previous;
+    if (!thought || thought.content !== content.trim() || thought.mood !== (mood ?? null)) {
+      res.status(409).json({ error: "This release request no longer matches the original." });
+      return;
+    }
 
-    res.status(201).json({
+    res.status(inserted ? 201 : 200).json({
       id: thought.id,
       userId: thought.userId,
       content: thought.content,
@@ -518,13 +598,14 @@ router.post("/thoughts", submitRateLimit, async (req, res) => {
       hasReactions: thought.feltThisCount + thought.madeThinkCount > 0,
       createdAt: thought.createdAt.toISOString(),
     });
-  } catch (err: any) {
-    console.error("POST /thoughts INSERT ERROR:", err);
+  } catch {
+    // Database errors may include submitted text or private identifiers.
+    console.error("POST /thoughts INSERT ERROR");
     res.status(500).json({ error: "Failed to save thought" });
   }
 });
 
-router.post("/thoughts/receive", receiveRateLimit, async (req, res) => {
+router.post(["/thoughts/receive", "/thoughts/receive-once"], requireSecureWrite, receiveRateLimit, async (req, res) => {
   const parsed = ReceiveThoughtBody.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: "Invalid request body" });
@@ -538,12 +619,23 @@ router.post("/thoughts/receive", receiveRateLimit, async (req, res) => {
   }
 
   const { userId } = auth;
+  const requestId = isKeyedWrite(req) ? getWriteRequestId(req.body?.requestId) : null;
+  if (requestId === undefined || (isKeyedWrite(req) && !requestId)) {
+    res.status(400).json({ error: "Invalid receive request ID." });
+    return;
+  }
   const excludedThoughtIds = normalizeExcludedThoughtIds(
     parsed.data.excludeThoughtIds,
   );
 
   try {
     await ensureAnonymousUser(userId);
+    const replay = await getReceiveReplay(userId, requestId);
+    if (replay !== undefined) {
+      if (replay) res.json(replay);
+      else res.status(410).json({ error: "That receive is no longer available." });
+      return;
+    }
 
     const { totalThoughts, thoughtsToday } = await getUserThoughtCounts(userId);
 
@@ -592,7 +684,13 @@ router.post("/thoughts/receive", receiveRateLimit, async (req, res) => {
       return;
     }
 
-    const receive = await recordThoughtReceived(userId, thought.id);
+    const receive = await recordThoughtReceived(userId, thought.id, requestId);
+    if (receive === "replay") {
+      const repeated = await getReceiveReplay(userId, requestId);
+      if (repeated) res.json(repeated);
+      else res.status(410).json({ error: "That receive is no longer available." });
+      return;
+    }
     if (receive === "limit") {
       res.status(429).json({ error: "Daily receive limit reached. Come back tomorrow." });
       return;
@@ -626,6 +724,7 @@ router.post("/thoughts/receive", receiveRateLimit, async (req, res) => {
       reactionCount: thought.feltThisCount + thought.madeThinkCount,
       hasReactions: thought.feltThisCount + thought.madeThinkCount > 0,
       source: thought.source,
+      ...(requestId ? { receiveState: await getReceiveStateForReply(userId) } : {}),
     });
   } catch (err: any) {
     console.error("POST /thoughts/receive ERROR:", err);
@@ -688,7 +787,7 @@ router.post("/thoughts/receive-preview", receiveRateLimit, async (req, res) => {
   }
 });
 
-router.post("/thoughts/receive-claim", receiveRateLimit, async (req, res) => {
+router.post(["/thoughts/receive-claim", "/thoughts/receive-claim-once"], requireSecureWrite, receiveRateLimit, async (req, res) => {
   const rawUserId = req.body?.userId;
   const thoughtId = Number(req.body?.thoughtId);
 
@@ -709,9 +808,20 @@ router.post("/thoughts/receive-claim", receiveRateLimit, async (req, res) => {
   }
 
   const { userId } = auth;
+  const requestId = isKeyedWrite(req) ? getWriteRequestId(req.body?.requestId) : null;
+  if (requestId === undefined || (isKeyedWrite(req) && !requestId)) {
+    res.status(400).json({ error: "Invalid receive request ID." });
+    return;
+  }
 
   try {
     await ensureAnonymousUser(userId);
+    const replay = await getReceiveReplay(userId, requestId, thoughtId);
+    if (replay !== undefined) {
+      if (replay) res.json(replay);
+      else res.status(410).json({ error: "That receive is no longer available." });
+      return;
+    }
 
     const { totalThoughts, thoughtsToday } = await getUserThoughtCounts(userId);
 
@@ -801,7 +911,13 @@ router.post("/thoughts/receive-claim", receiveRateLimit, async (req, res) => {
       return;
     }
 
-    const receive = await recordThoughtReceived(userId, thought.id);
+    const receive = await recordThoughtReceived(userId, thought.id, requestId);
+    if (receive === "replay") {
+      const repeated = await getReceiveReplay(userId, requestId, thoughtId);
+      if (repeated) res.json(repeated);
+      else res.status(410).json({ error: "That receive is no longer available." });
+      return;
+    }
     if (receive === "limit") {
       res.status(429).json({ error: "Daily receive limit reached. Come back tomorrow." });
       return;
@@ -833,6 +949,7 @@ router.post("/thoughts/receive-claim", receiveRateLimit, async (req, res) => {
       reactionCount: thought.feltThisCount + thought.madeThinkCount,
       hasReactions: thought.feltThisCount + thought.madeThinkCount > 0,
       source: thought.userId === SEED_USER_ID ? "seed" : "user",
+      ...(requestId ? { receiveState: await getReceiveStateForReply(userId) } : {}),
     });
   } catch (err: any) {
     console.error("POST /thoughts/receive-claim ERROR:", err);

@@ -27,6 +27,7 @@ export type AnonymousUser = typeof anonymousUsersTable.$inferSelect;
 export const thoughtsTable = pgTable("thoughts", {
   id: serial("id").primaryKey(),
   userId: text("user_id").notNull(),
+  releaseRequestId: text("release_request_id"),
   content: text("content").notNull(),
   mood: text("mood"),
   category: text("category"),
@@ -45,10 +46,11 @@ export const thoughtsTable = pgTable("thoughts", {
   updatedAt: timestamp("updated_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
-});
+}, (table) => [uniqueIndex("thoughts_release_request_unique").on(table.userId, table.releaseRequestId)]);
 
 export const insertThoughtSchema = createInsertSchema(thoughtsTable).omit({
   id: true,
+  releaseRequestId: true,
   moderationStatus: true,
   moderationReason: true,
   moderationUpdatedAt: true,
@@ -89,11 +91,12 @@ export type DailyThoughtSelection =
 export const receivesTable = pgTable("receives", {
   id: serial("id").primaryKey(),
   userId: text("user_id").notNull(),
+  receiveRequestId: text("receive_request_id"),
   thoughtId: integer("thought_id").notNull(),
   receivedAt: timestamp("received_at", { withTimezone: true })
     .notNull()
     .defaultNow(),
-});
+}, (table) => [uniqueIndex("receives_request_unique").on(table.userId, table.receiveRequestId)]);
 
 export type Receive = typeof receivesTable.$inferSelect;
 

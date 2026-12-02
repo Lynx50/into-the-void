@@ -96,6 +96,9 @@ try {
   assert.deepEqual((await holds()).counts, []);
   await call("/thoughts/held-reaction-counts", 401, null, { thoughtIds: [t.id] });
   await call("/thoughts", 201, b.sessionToken, { userId: b.userId, content: "A cup of tea made the rainy morning feel calmer." });
+  const unlocked = await call("/thoughts/receive-count?userId=" + b.userId, 200, b.sessionToken);
+  assert.equal(unlocked.unlockedToday, true);
+  assert.equal(unlocked.remaining, 3);
   await call("/thoughts", 201, c.sessionToken, { userId: c.userId, content: "I found a familiar book in the waiting room today." });
   const excluded = (await db.query("SELECT id FROM thoughts WHERE user_id <> '__seed__' AND id <> $1", [t.id])).rows.map(({ id }) => id);
   assert.equal((await call("/thoughts/receive", 200, b.sessionToken, { userId: b.userId, excludeThoughtIds: excluded })).id, t.id);
@@ -122,6 +125,28 @@ try {
   assert.deepEqual(statuses.sort(), [200, 200, 429, 429]);
   const remaining = await call("/thoughts/receive-count?userId=" + b.userId, 200, b.sessionToken);
   assert.equal(remaining.remaining, 0);
+  const requestId = () => randomBytes(16).toString("hex");
+  const release = { userId: a.userId, content: "A quiet light was still on by the window.", requestId: requestId() };
+  // Discard the first response after the successful write, then retry the same action.
+  await call("/thoughts/release-once", 201, a.sessionToken, release);
+  const releasedAgain = await call("/thoughts/release-once", 200, a.sessionToken, release);
+  assert.equal((await db.query("SELECT count(*) FROM thoughts WHERE user_id=$1 AND release_request_id=$2",
+    [a.userId, release.requestId])).rows[0].count, "1");
+  await call("/thoughts/release-once", 409, a.sessionToken, { ...release, content: "A different action must not replay an old one." });
+  const claim = { userId: c.userId, thoughtId: releasedAgain.id, requestId: requestId() };
+  await call("/thoughts/receive-claim-once", 200, c.sessionToken, claim);
+  assert.equal((await call("/thoughts/receive-claim-once", 200, c.sessionToken, claim)).id, releasedAgain.id);
+  const receiveOnce = { userId: c.userId, requestId: requestId() };
+  const third = await call("/thoughts/receive-once", 200, c.sessionToken, receiveOnce);
+  const replayAtLimit = await call("/thoughts/receive-once", 200, c.sessionToken, receiveOnce);
+  assert.equal(third.id, replayAtLimit.id);
+  assert.equal(replayAtLimit.receiveState.count, 3);
+  assert.equal("userId" in replayAtLimit, false);
+  assert.equal((await call("/thoughts/receive-count?userId=" + c.userId, 200, c.sessionToken)).remaining, 0);
+  await call("/thoughts/receive-once", 429, c.sessionToken, { ...receiveOnce, requestId: requestId() });
+  await db.query("UPDATE thoughts SET moderation_status='quarantined' WHERE id=$1", [releasedAgain.id]);
+  await call("/thoughts/receive-claim-once", 410, c.sessionToken, claim);
+  console.log("PASS: durable Release, cached claim and direct Receive replay after a committed write; three-receive cap and moderation preserved.");
   await db.query("UPDATE thoughts SET moderation_status='quarantined' WHERE id=$1", [t.id]);
   assert.deepEqual((await holds()).counts, []);
   await call(`/thoughts/${t.id}/react`, 404, c.sessionToken, { userId: c.userId, reactionType: "made_think" });
