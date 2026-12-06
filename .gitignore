@@ -51,3 +51,14 @@ Thumbs.db
 # Replit
 .cache/
 .local/
+
+# Credential scratch notes must never be committed.
+npg_*.txt
+**/npg_*.txt
+**/.env.*
+!**/.env.example
+!**/.env.sample
+!**/.env.template
+
+__pycache__/
+*.pyc
